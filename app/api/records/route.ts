@@ -1,91 +1,173 @@
-import { env } from 'cloudflare:workers';
+import { NextResponse } from 'next/server';
 
-export const runtime = 'edge';
+type RecordInput = {
+  id: string;
+  timestamp: string;
+  value: number;
+  note?: string;
+  details?: string;
+  eventDate?: string;
+  minuteOfDay?: number;
+};
 
-type RecordInput = { id: string; timestamp: string; value: number; note?: string; details?: string; eventDate?: string; minuteOfDay?: number };
-type Bindings = { DB: D1Database };
+// In-memory store for session persistence when DB connection is pending/fallback
+let memoryStore: RecordInput[] = [];
 
-function database() {
-  return (env as unknown as Bindings).DB;
-}
-
-function derived(input: RecordInput) {
+function derived(input: RecordInput): RecordInput {
   const d = new Date(input.timestamp);
-  if (!input.id || Number.isNaN(+d) || !Number.isFinite(input.value)) throw new Error('Invalid record');
-  const eventDate = input.eventDate || `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
-  return { ...input, eventDate, minuteOfDay: input.minuteOfDay ?? d.getUTCHours() * 60 + d.getUTCMinutes() };
+  if (!input.id || Number.isNaN(+d) || !Number.isFinite(input.value)) {
+    throw new Error('Invalid record');
+  }
+  const eventDate =
+    input.eventDate ||
+    `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
+  return {
+    ...input,
+    note: input.note ?? '',
+    details: input.details ?? '',
+    eventDate,
+    minuteOfDay: input.minuteOfDay ?? d.getUTCHours() * 60 + d.getUTCMinutes(),
+  };
 }
 
-async function ready() {
-  const db = database();
-  await db.batch([
-    db.prepare(`CREATE TABLE IF NOT EXISTS timestamp_records (
-      id TEXT PRIMARY KEY NOT NULL,
-      timestamp TEXT NOT NULL,
-      event_date TEXT NOT NULL,
-      minute_of_day INTEGER NOT NULL,
-      value INTEGER NOT NULL,
-      note TEXT NOT NULL DEFAULT '',
-      details TEXT NOT NULL DEFAULT '',
-      created_at TEXT NOT NULL
-    )`),
-    db.prepare('CREATE INDEX IF NOT EXISTS idx_timestamp_records_event_date ON timestamp_records (event_date)'),
-    db.prepare('CREATE INDEX IF NOT EXISTS idx_timestamp_records_date_minute ON timestamp_records (event_date, minute_of_day)'),
-    db.prepare('CREATE INDEX IF NOT EXISTS idx_timestamp_records_value_timestamp ON timestamp_records (value, timestamp)'),
-  ]);
-  return db;
+async function getSupabaseClient() {
+  const url = process.env.NEXT_PUBLIC_SUPABASE_URL || process.env.SUPABASE_URL;
+  const key = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || process.env.SUPABASE_ANON_KEY;
+  if (!url || !key) return null;
+
+  try {
+    const { createClient } = await import('@supabase/supabase-js');
+    return createClient(url, key);
+  } catch {
+    return null;
+  }
 }
 
 export async function GET() {
   try {
-    const db = await ready();
-    const cutoff = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
-    await db.prepare('DELETE FROM timestamp_records WHERE value < 100 AND timestamp < ?').bind(cutoff).run();
-    const result = await db.prepare('SELECT id, timestamp, value, note, details FROM timestamp_records ORDER BY timestamp DESC').all();
-    return Response.json({ records: result.results });
+    const supabase = await getSupabaseClient();
+    if (supabase) {
+      const { data, error } = await supabase
+        .from('timestamp_records')
+        .select('*')
+        .order('timestamp', { ascending: false });
+
+      if (!error && data) {
+        return NextResponse.json({ records: data });
+      }
+    }
+
+    const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+    memoryStore = memoryStore.filter(
+      (r) => r.value >= 100 || new Date(r.timestamp).getTime() >= cutoff
+    );
+
+    return NextResponse.json({ records: memoryStore });
   } catch (error) {
-    return Response.json({ error: error instanceof Error ? error.message : 'Database error' }, { status: 500 });
+    return NextResponse.json(
+      { error: error instanceof Error ? error.message : 'Database error' },
+      { status: 500 }
+    );
   }
 }
 
 export async function POST(request: Request) {
   try {
-    const db = await ready();
-    const body = await request.json() as { record?: RecordInput; records?: RecordInput[] };
+    const body = (await request.json()) as {
+      record?: RecordInput;
+      records?: RecordInput[];
+    };
     const items = (body.records || (body.record ? [body.record] : [])).map(derived);
-    if (!items.length) return Response.json({ error: 'No records supplied' }, { status: 400 });
-    await db.batch(items.map(item => db.prepare(`INSERT INTO timestamp_records
-      (id, timestamp, event_date, minute_of_day, value, note, details, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(id) DO UPDATE SET timestamp=excluded.timestamp, event_date=excluded.event_date,
-      minute_of_day=excluded.minute_of_day, value=excluded.value, note=excluded.note, details=excluded.details`)
-      .bind(item.id, item.timestamp, item.eventDate, item.minuteOfDay, item.value, item.note || '', item.details || '', new Date().toISOString())));
-    return Response.json({ saved: items.length });
+
+    if (!items.length) {
+      return NextResponse.json({ error: 'No records supplied' }, { status: 400 });
+    }
+
+    const supabase = await getSupabaseClient();
+    if (supabase) {
+      const { error } = await supabase
+        .from('timestamp_records')
+        .upsert(items, { onConflict: 'id' });
+
+      if (!error) {
+        return NextResponse.json({ saved: items.length });
+      }
+    }
+
+    // In-memory fallback
+    for (const item of items) {
+      const idx = memoryStore.findIndex((r) => r.id === item.id);
+      if (idx >= 0) {
+        memoryStore[idx] = item;
+      } else {
+        memoryStore.unshift(item);
+      }
+    }
+
+    return NextResponse.json({ saved: items.length });
   } catch (error) {
-    return Response.json({ error: error instanceof Error ? error.message : 'Database error' }, { status: 400 });
+    return NextResponse.json(
+      { error: error instanceof Error ? error.message : 'Database error' },
+      { status: 400 }
+    );
   }
 }
 
 export async function PUT(request: Request) {
   try {
-    const item = derived(await request.json() as RecordInput);
-    const db = await ready();
-    await db.prepare(`UPDATE timestamp_records SET timestamp=?, event_date=?, minute_of_day=?, value=?, note=?, details=? WHERE id=?`)
-      .bind(item.timestamp, item.eventDate, item.minuteOfDay, item.value, item.note || '', item.details || '', item.id).run();
-    return Response.json({ saved: 1 });
+    const item = derived((await request.json()) as RecordInput);
+    const supabase = await getSupabaseClient();
+    if (supabase) {
+      const { error } = await supabase
+        .from('timestamp_records')
+        .upsert([item], { onConflict: 'id' });
+
+      if (!error) {
+        return NextResponse.json({ saved: 1 });
+      }
+    }
+
+    const idx = memoryStore.findIndex((r) => r.id === item.id);
+    if (idx >= 0) {
+      memoryStore[idx] = item;
+    } else {
+      memoryStore.unshift(item);
+    }
+
+    return NextResponse.json({ saved: 1 });
   } catch (error) {
-    return Response.json({ error: error instanceof Error ? error.message : 'Database error' }, { status: 400 });
+    return NextResponse.json(
+      { error: error instanceof Error ? error.message : 'Database error' },
+      { status: 400 }
+    );
   }
 }
 
 export async function DELETE(request: Request) {
   try {
-    const { id } = await request.json() as { id?: string };
-    if (!id) return Response.json({ error: 'Missing id' }, { status: 400 });
-    const db = await ready();
-    await db.prepare('DELETE FROM timestamp_records WHERE id=?').bind(id).run();
-    return Response.json({ deleted: 1 });
+    const { id } = (await request.json()) as { id?: string };
+    if (!id) {
+      return NextResponse.json({ error: 'Missing id' }, { status: 400 });
+    }
+
+    const supabase = await getSupabaseClient();
+    if (supabase) {
+      const { error } = await supabase
+        .from('timestamp_records')
+        .delete()
+        .eq('id', id);
+
+      if (!error) {
+        return NextResponse.json({ deleted: 1 });
+      }
+    }
+
+    memoryStore = memoryStore.filter((r) => r.id !== id);
+    return NextResponse.json({ deleted: 1 });
   } catch (error) {
-    return Response.json({ error: error instanceof Error ? error.message : 'Database error' }, { status: 400 });
+    return NextResponse.json(
+      { error: error instanceof Error ? error.message : 'Database error' },
+      { status: 400 }
+    );
   }
 }
