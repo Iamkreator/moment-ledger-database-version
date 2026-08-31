@@ -50,7 +50,6 @@
     "oxfmt": "0.61.0",
     "oxlint": "1.76.0",
     "oxlint-tsgolint": "7.0.2001",
-    "@rolldown/binding-linux-x64-gnu": "^1.2.6",
     "@rolldown/binding-win32-x64-msvc": "^1.2.6",
     "tailwindcss": "4.2.1",
     "typescript": "5.9.3",
